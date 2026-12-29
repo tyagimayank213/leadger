@@ -134,7 +134,7 @@ export class SavingsController {
         return { name: groupName, setAside: text(setAside), found: text(found), difference: text(found.minus(setAside)), pots: p.map((x) => ({ ...x, amount: text(x.amount) })), places: w.map((x) => ({ ...x, amount: text(x.amount) })) };
       });
       const doubled = add(expected.filter((x) => x.kind === 'other_group').map((x) => D(x.amount)));
-      return { total: text(add(groups.map((g) => D(g.setAside))).minus(doubled)), groups };
+      return { total: text(add(groups.map((g) => D(g.setAside))).minus(doubled)), stillToCome: text(add(expected.filter((x) => x.kind === 'expected').map((x) => D(x.amount)))), groups };
     });
   }
   @Post('savings') @Doc('Create a savings pot', NewPot)

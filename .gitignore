@@ -3,7 +3,7 @@ dist
 .data
 .env
 .expo
-src/generated
+apps/api/src/generated
 *.xlsx
 *.import.json
 .setup-done
