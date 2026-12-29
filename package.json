@@ -1,5 +1,5 @@
 { "name": "familyflow", "private": true, "workspaces": ["apps/*"],
-  "engines": { "node": ">=22.13" },
+  "engines": { "node": ">=22.18" },
   "scripts": {
     "api": "npm run start -w @familyflow/api", "app": "npm run start -w @familyflow/mobile",
     "start": "node tools/start.mjs", "test": "npm test -w @familyflow/api", "import:data": "node tools/import-data.mjs" } }
