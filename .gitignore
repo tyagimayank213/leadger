@@ -1,0 +1,9 @@
+node_modules
+dist
+.data
+.env
+.expo
+src/generated
+*.xlsx
+*.import.json
+.setup-done

@@ -1,0 +1,542 @@
+generator client {
+  provider     = "prisma-client"
+  output       = "../src/generated/prisma"
+  moduleFormat = "esm"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model account_balances {
+  ledger_account_id String          @id @db.Uuid
+  space_id          String          @db.Uuid
+  balance           Decimal         @default(0) @db.Decimal(19, 4)
+  updated_at        DateTime        @default(now()) @db.Timestamptz(6)
+  ledger_accounts   ledger_accounts @relation(fields: [ledger_account_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([ledger_account_id, space_id])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model accounts {
+  id                  String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id            String          @db.Uuid
+  ledger_account_id   String          @unique @db.Uuid
+  name                String
+  type                String
+  institution         String?
+  group_name          String?
+  needs_review        Boolean         @default(false)
+  last4               String?         @db.Char(4)
+  currency            String          @default("INR") @db.Char(3)
+  custodian_member_id String?         @db.Uuid
+  status              String          @default("active")
+  opened_on           DateTime        @db.Date
+  created_at          DateTime        @default(now()) @db.Timestamptz(6)
+  family_members      family_members? @relation(fields: [custodian_member_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  ledger_accounts     ledger_accounts @relation(fields: [ledger_account_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  spaces              spaces          @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  commitments         commitments[]
+  credit_cards        credit_cards?
+  plan_items          plan_items[]
+
+  @@unique([id, space_id])
+  @@unique([ledger_account_id, space_id])
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model audit_logs {
+  id            BigInt   @id @default(autoincrement())
+  space_id      String?  @db.Uuid
+  actor_user_id String?  @db.Uuid
+  action        String
+  entity        String
+  entity_id     String?
+  before        Json?
+  after         Json?
+  request_id    String?
+  at            DateTime @default(now()) @db.Timestamptz(6)
+  users         users?   @relation(fields: [actor_user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  spaces        spaces?  @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model commitment_payments {
+  id             String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id       String        @db.Uuid
+  commitment_id  String        @db.Uuid
+  due_on         DateTime      @db.Date
+  amount_paid    Decimal       @db.Decimal(19, 4)
+  transaction_id String?       @db.Uuid
+  commitments    commitments   @relation(fields: [commitment_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  transactions   transactions? @relation(fields: [transaction_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model commitments {
+  id                  String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id            String                @db.Uuid
+  name                String
+  kind                String
+  starts_on           DateTime              @db.Date
+  ends_on             DateTime              @db.Date
+  monthly_amount      Decimal               @db.Decimal(19, 4)
+  instalments         Int
+  paid_before         Int                   @default(0)
+  payout_amount       Decimal?              @db.Decimal(19, 4)
+  annual_rate         Decimal?              @db.Decimal(7, 4)
+  plan_item_id        String?               @db.Uuid
+  account_id          String?               @db.Uuid
+  needs_review        Boolean               @default(false)
+  commitment_payments commitment_payments[]
+  accounts            accounts?             @relation(fields: [account_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  plan_items          plan_items?           @relation(fields: [plan_item_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  spaces              spaces                @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([id, space_id])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model credit_cards {
+  account_id     String   @id @db.Uuid
+  space_id       String   @db.Uuid
+  credit_limit   Decimal  @db.Decimal(19, 4)
+  statement_day  Int
+  due_days_after Int?
+  accounts       accounts @relation(fields: [account_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  spaces         spaces   @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([account_id, space_id])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model expected_money {
+  id           String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id     String    @db.Uuid
+  group_name   String?
+  name         String
+  kind         String    @default("expected")
+  amount       Decimal   @db.Decimal(19, 4)
+  due_on       DateTime? @db.Date
+  needs_review Boolean   @default(false)
+  spaces       spaces    @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model families {
+  id                 String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name               String
+  currency           String               @default("INR") @db.Char(3)
+  timezone           String               @default("Asia/Kolkata")
+  month_start_day    Int                  @default(1)
+  status             String               @default("active")
+  created_by         String               @db.Uuid
+  created_at         DateTime             @default(now()) @db.Timestamptz(6)
+  users              users                @relation(fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  family_invitations family_invitations[]
+  family_members     family_members[]
+  roles              roles[]
+  sharing_grants     sharing_grants[]
+  spaces             spaces?
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model family_invitations {
+  id             String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  family_id      String          @db.Uuid
+  contact        String
+  role_id        String          @db.Uuid
+  member_id      String?         @db.Uuid
+  token_hash     String          @unique
+  expires_at     DateTime        @db.Timestamptz(6)
+  accepted_at    DateTime?       @db.Timestamptz(6)
+  invited_by     String          @db.Uuid
+  families       families        @relation(fields: [family_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users          users           @relation(fields: [invited_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  family_members family_members? @relation(fields: [member_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  roles          roles           @relation(fields: [role_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model family_members {
+  id                          String                        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  family_id                   String                        @db.Uuid
+  user_id                     String?                       @db.Uuid
+  display_name                String
+  role_id                     String                        @db.Uuid
+  status                      String                        @default("active")
+  joined_at                   DateTime                      @default(now()) @db.Timestamptz(6)
+  accounts                    accounts[]
+  family_invitations          family_invitations[]
+  families                    families                      @relation(fields: [family_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  roles                       roles                         @relation(fields: [role_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users                       users?                        @relation(fields: [user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  member_permission_overrides member_permission_overrides[]
+  sharing_grants              sharing_grants[]
+
+  @@unique([family_id, user_id])
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model idempotency_keys {
+  user_id      String   @db.Uuid
+  key          String
+  request_hash String
+  response     Json?
+  created_at   DateTime @default(now()) @db.Timestamptz(6)
+  users        users    @relation(fields: [user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([user_id, key])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model ledger_accounts {
+  id                  String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id            String                @db.Uuid
+  code                String
+  name                String
+  class               String
+  currency            String                @default("INR") @db.Char(3)
+  account_balances    account_balances?
+  accounts            accounts?
+  spaces              spaces                @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transaction_entries transaction_entries[]
+
+  @@unique([id, space_id])
+  @@unique([space_id, code])
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model member_permission_overrides {
+  member_id       String         @db.Uuid
+  permission_code String
+  allowed         Boolean
+  family_members  family_members @relation(fields: [member_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  permissions     permissions    @relation(fields: [permission_code], references: [code], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([member_id, permission_code])
+}
+
+model permissions {
+  code                        String                        @id
+  description                 String
+  member_permission_overrides member_permission_overrides[]
+  role_permissions            role_permissions[]
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model plan_items {
+  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id               String                  @db.Uuid
+  section                String
+  name                   String
+  kind                   String
+  pay_method             String?
+  amount                 Decimal                 @db.Decimal(19, 4)
+  sort                   Int                     @default(0)
+  default_account_id     String?                 @db.Uuid
+  category_id            String?                 @db.Uuid
+  goal_id                String?                 @db.Uuid
+  archived_at            DateTime?               @db.Timestamptz(6)
+  created_at             DateTime                @default(now()) @db.Timestamptz(6)
+  commitments            commitments[]
+  transaction_categories transaction_categories? @relation(fields: [category_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  accounts               accounts?               @relation(fields: [default_account_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  savings_goals          savings_goals?          @relation(fields: [goal_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  spaces                 spaces                  @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  plan_payments          plan_payments[]
+
+  @@unique([id, space_id])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model plan_payments {
+  id                  String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id            String             @db.Uuid
+  plan_item_id        String             @db.Uuid
+  month               DateTime           @db.Date
+  amount              Decimal            @db.Decimal(19, 4)
+  planned_amount      Decimal            @db.Decimal(19, 4)
+  paid_on             DateTime?          @db.Date
+  transaction_id      String?            @unique @db.Uuid
+  imported            Boolean            @default(false)
+  created_by          String             @db.Uuid
+  created_at          DateTime           @default(now()) @db.Timestamptz(6)
+  savings_movement_id String?            @unique @db.Uuid
+  users               users              @relation(fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  plan_items          plan_items         @relation(fields: [plan_item_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  savings_movements   savings_movements? @relation(fields: [savings_movement_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transactions        transactions?      @relation(fields: [transaction_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([space_id, month], map: "plan_payments_month")
+}
+
+model role_permissions {
+  role_id         String      @db.Uuid
+  permission_code String
+  permissions     permissions @relation(fields: [permission_code], references: [code], onDelete: NoAction, onUpdate: NoAction)
+  roles           roles       @relation(fields: [role_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@id([role_id, permission_code])
+}
+
+model roles {
+  id                 String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  family_id          String?              @db.Uuid
+  name               String
+  family_invitations family_invitations[]
+  family_members     family_members[]
+  role_permissions   role_permissions[]
+  families           families?            @relation(fields: [family_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@unique([family_id, name])
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model savings_goals {
+  id                String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id          String              @db.Uuid
+  name              String
+  group_name        String?
+  target_amount     Decimal?            @db.Decimal(19, 4)
+  target_date       DateTime?           @db.Date
+  needs_review      Boolean             @default(false)
+  archived_at       DateTime?           @db.Timestamptz(6)
+  created_at        DateTime            @default(now()) @db.Timestamptz(6)
+  plan_items        plan_items[]
+  spaces            spaces              @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  savings_movements savings_movements[]
+
+  @@unique([id, space_id])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model savings_movements {
+  id                      String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id                String              @db.Uuid
+  goal_id                 String              @db.Uuid
+  kind                    String
+  amount                  Decimal             @db.Decimal(19, 4)
+  reason                  String?
+  returns_movement_id     String?             @db.Uuid
+  transaction_id          String?             @db.Uuid
+  created_by              String              @db.Uuid
+  created_at              DateTime            @default(now()) @db.Timestamptz(6)
+  plan_payments           plan_payments?
+  users                   users               @relation(fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  savings_goals           savings_goals       @relation(fields: [goal_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  savings_movements       savings_movements?  @relation("savings_movementsTosavings_movements", fields: [returns_movement_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  other_savings_movements savings_movements[] @relation("savings_movementsTosavings_movements")
+  transactions            transactions?       @relation(fields: [transaction_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model sharing_grants {
+  id             String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id       String          @db.Uuid
+  family_id      String          @db.Uuid
+  member_id      String?         @db.Uuid
+  level          String
+  granted_at     DateTime        @default(now()) @db.Timestamptz(6)
+  revoked_at     DateTime?       @db.Timestamptz(6)
+  families       families        @relation(fields: [family_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  family_members family_members? @relation(fields: [member_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  spaces         spaces          @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model spaces {
+  id                                        String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind                                      String
+  family_id                                 String?                  @unique @db.Uuid
+  owner_user_id                             String?                  @unique @db.Uuid
+  currency                                  String                   @default("INR") @db.Char(3)
+  accounts                                  accounts[]
+  audit_logs                                audit_logs[]
+  commitments                               commitments[]
+  credit_cards                              credit_cards[]
+  expected_money                            expected_money[]
+  ledger_accounts                           ledger_accounts[]
+  plan_items                                plan_items[]
+  savings_goals                             savings_goals[]
+  sharing_grants                            sharing_grants[]
+  families                                  families?                @relation(fields: [family_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users                                     users?                   @relation(fields: [owner_user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  support_access_grants                     support_access_grants[]
+  transaction_categories                    transaction_categories[]
+  transactions                              transactions[]
+  transfers_transfers_from_space_idTospaces transfers[]              @relation("transfers_from_space_idTospaces")
+  transfers_transfers_to_space_idTospaces   transfers[]              @relation("transfers_to_space_idTospaces")
+}
+
+model support_access_grants {
+  id                                               String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id                                         String    @db.Uuid
+  admin_user_id                                    String    @db.Uuid
+  reason                                           String
+  approved_by                                      String?   @db.Uuid
+  approved_at                                      DateTime? @db.Timestamptz(6)
+  expires_at                                       DateTime  @db.Timestamptz(6)
+  revoked_at                                       DateTime? @db.Timestamptz(6)
+  users_support_access_grants_admin_user_idTousers users     @relation("support_access_grants_admin_user_idTousers", fields: [admin_user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_support_access_grants_approved_byTousers   users?    @relation("support_access_grants_approved_byTousers", fields: [approved_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  spaces                                           spaces    @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model transaction_categories {
+  id                           String                   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id                     String                   @db.Uuid
+  parent_id                    String?                  @db.Uuid
+  name                         String
+  kind                         String
+  archived_at                  DateTime?                @db.Timestamptz(6)
+  plan_items                   plan_items[]
+  transaction_categories       transaction_categories?  @relation("transaction_categoriesTotransaction_categories", fields: [parent_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  other_transaction_categories transaction_categories[] @relation("transaction_categoriesTotransaction_categories")
+  spaces                       spaces                   @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transaction_entries          transaction_entries[]
+
+  @@unique([id, space_id])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model transaction_entries {
+  id                     String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  transaction_id         String                  @db.Uuid
+  space_id               String                  @db.Uuid
+  ledger_account_id      String                  @db.Uuid
+  category_id            String?                 @db.Uuid
+  amount                 Decimal                 @db.Decimal(19, 4)
+  transaction_categories transaction_categories? @relation(fields: [category_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  ledger_accounts        ledger_accounts         @relation(fields: [ledger_account_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+  transactions           transactions            @relation(fields: [transaction_id, space_id], references: [id, space_id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([ledger_account_id], map: "entries_ledger")
+  @@index([transaction_id], map: "entries_transaction")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model transactions {
+  id                                                    String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  space_id                                              String                @db.Uuid
+  number                                                BigInt                @unique @default(autoincrement())
+  type                                                  String
+  status                                                String                @default("draft")
+  occurred_at                                           DateTime              @db.Timestamptz(6)
+  description                                           String
+  notes                                                 String?
+  currency                                              String                @default("INR") @db.Char(3)
+  amount                                                Decimal               @db.Decimal(19, 4)
+  reverses_id                                           String?               @unique @db.Uuid
+  needs_review                                          Boolean               @default(false)
+  created_by                                            String                @db.Uuid
+  updated_by                                            String?               @db.Uuid
+  posted_at                                             DateTime?             @db.Timestamptz(6)
+  created_at                                            DateTime              @default(now()) @db.Timestamptz(6)
+  updated_at                                            DateTime              @default(now()) @db.Timestamptz(6)
+  commitment_payments                                   commitment_payments[]
+  plan_payments                                         plan_payments?
+  savings_movements                                     savings_movements[]
+  transaction_entries                                   transaction_entries[]
+  users_transactions_created_byTousers                  users                 @relation("transactions_created_byTousers", fields: [created_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transactions                                          transactions?         @relation("transactionsTotransactions", fields: [reverses_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  other_transactions                                    transactions?         @relation("transactionsTotransactions")
+  spaces                                                spaces                @relation(fields: [space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  users_transactions_updated_byTousers                  users?                @relation("transactions_updated_byTousers", fields: [updated_by], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transfers_transfers_from_transaction_idTotransactions transfers?            @relation("transfers_from_transaction_idTotransactions")
+  transfers_transfers_to_transaction_idTotransactions   transfers?            @relation("transfers_to_transaction_idTotransactions")
+
+  @@unique([id, space_id])
+  @@index([space_id, occurred_at(sort: Desc)], map: "transactions_space_date")
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model transfers {
+  id                                                       String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  kind                                                     String
+  from_space_id                                            String        @db.Uuid
+  to_space_id                                              String        @db.Uuid
+  amount                                                   Decimal       @db.Decimal(19, 4)
+  from_transaction_id                                      String?       @unique @db.Uuid
+  to_transaction_id                                        String?       @unique @db.Uuid
+  status                                                   String
+  created_at                                               DateTime      @default(now()) @db.Timestamptz(6)
+  spaces_transfers_from_space_idTospaces                   spaces        @relation("transfers_from_space_idTospaces", fields: [from_space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transactions_transfers_from_transaction_idTotransactions transactions? @relation("transfers_from_transaction_idTotransactions", fields: [from_transaction_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  spaces_transfers_to_space_idTospaces                     spaces        @relation("transfers_to_space_idTospaces", fields: [to_space_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  transactions_transfers_to_transaction_idTotransactions   transactions? @relation("transfers_to_transaction_idTotransactions", fields: [to_transaction_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model user_devices {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id    String   @db.Uuid
+  platform   String
+  push_token String?  @unique
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+  users      users    @relation(fields: [user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+model user_sessions {
+  id                 String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  user_id            String    @db.Uuid
+  family_token       String    @db.Uuid
+  refresh_token_hash String    @unique
+  device_name        String?
+  expires_at         DateTime  @db.Timestamptz(6)
+  rotated_at         DateTime? @db.Timestamptz(6)
+  revoked_at         DateTime? @db.Timestamptz(6)
+  created_at         DateTime  @default(now()) @db.Timestamptz(6)
+  users              users     @relation(fields: [user_id], references: [id], onDelete: NoAction, onUpdate: NoAction)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+model users {
+  id                                                               String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  email                                                            String?                 @unique
+  mobile                                                           String?                 @unique
+  password_hash                                                    String
+  full_name                                                        String
+  locale                                                           String                  @default("en-IN")
+  failed_logins                                                    Int                     @default(0)
+  locked_until                                                     DateTime?               @db.Timestamptz(6)
+  is_super_admin                                                   Boolean                 @default(false)
+  status                                                           String                  @default("active")
+  mfa_secret_encrypted                                             Bytes?
+  mfa_enabled_at                                                   DateTime?               @db.Timestamptz(6)
+  created_at                                                       DateTime                @default(now()) @db.Timestamptz(6)
+  updated_at                                                       DateTime                @default(now()) @db.Timestamptz(6)
+  audit_logs                                                       audit_logs[]
+  families                                                         families[]
+  family_invitations                                               family_invitations[]
+  family_members                                                   family_members[]
+  idempotency_keys                                                 idempotency_keys[]
+  plan_payments                                                    plan_payments[]
+  savings_movements                                                savings_movements[]
+  spaces                                                           spaces?
+  support_access_grants_support_access_grants_admin_user_idTousers support_access_grants[] @relation("support_access_grants_admin_user_idTousers")
+  support_access_grants_support_access_grants_approved_byTousers   support_access_grants[] @relation("support_access_grants_approved_byTousers")
+  transactions_transactions_created_byTousers                      transactions[]          @relation("transactions_created_byTousers")
+  transactions_transactions_updated_byTousers                      transactions[]          @relation("transactions_updated_byTousers")
+  user_devices                                                     user_devices[]
+  user_sessions                                                    user_sessions[]
+}
