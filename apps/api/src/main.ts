@@ -1,5 +1,5 @@
 import 'reflect-metadata';
-import { Controller, Get, Module, SetMetadata } from '@nestjs/common';
+import { Controller, Get, Inject, Module, SetMetadata } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
@@ -18,7 +18,8 @@ import { PlanController, SavingsController } from './plan.js';
 
 @Controller('health')
 class HealthController {
-  @SetMetadata('public', true) @Get() health() { return { ok: true }; }
+  constructor(@Inject(Db) private readonly db: Db) {}
+  @SetMetadata('public', true) @Get() async health() { await this.db.ping(); return { ok: true }; }
 }
 
 @Module({

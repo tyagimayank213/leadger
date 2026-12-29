@@ -2,6 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+const envFile = resolve(import.meta.dirname, '../.env'); // a developer's own settings, never in git
+if (existsSync(envFile)) process.loadEnvFile(envFile);
+
 const production = process.env.NODE_ENV === 'production';
 const dataDir = resolve(process.env.DATA_DIR ?? '.data');
 
@@ -23,7 +26,9 @@ export const config = {
   production,
   dataDir,
   port: Number(process.env.PORT ?? 3000),
-  databaseUrl: process.env.DATABASE_URL,
+  mongoUri: process.env.MONGODB_URI || undefined,
+  /** Leave empty to use the database named in the address. */
+  mongoDatabase: process.env.MONGODB_DATABASE || undefined,
   jwtSecret: jwtSecret(),
   accessMinutes: 15,
   refreshDays: 30,
@@ -31,4 +36,4 @@ export const config = {
   webDir: resolve(process.env.WEB_DIR ?? join(import.meta.dirname, '../../mobile/dist')),
   webOrigins: (process.env.WEB_ORIGINS ?? 'http://localhost:8081').split(','),
 };
-if (production && !config.databaseUrl) throw new Error('DATABASE_URL is required in production');
+if (production && !config.mongoUri) throw new Error('MONGODB_URI is required in production');

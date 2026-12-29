@@ -1,70 +1,63 @@
-import { BadRequestException, NotFoundException } from '@nestjs/common';
+import { BadRequestException } from '@nestjs/common';
 import { Decimal } from 'decimal.js';
-import type { Tx } from './db.js';
-import type { Prisma } from './generated/prisma/client.js';
+import { randomUUID } from 'node:crypto';
+import { D, dec, type Book, type Num } from './db.js';
+import { systemLedger } from './spaces.js';
 
+export { D, dec } from './db.js';
 export type Entry = { ledgerId: string; amount: Decimal; categoryId?: string | null };
-export const D = (v: Decimal.Value | { toString(): string }) => new Decimal(v.toString());
-export const text = (v: Decimal.Value | { toString(): string } | null | undefined) => D(v ?? 0).toDecimalPlaces(2).toFixed(2);
-export const monthStart = (m: string) => new Date(`${m}-01T00:00:00Z`);
+export type Posting = { type: string; description: string; on: string; entries: Entry[]; notes?: string; reversesId?: string; needsReview?: boolean; crossesSpaces?: boolean };
+export const text = (v: Num) => D(v).toDecimalPlaces(2).toFixed(2);
+export const total = (list: Num[]) => list.reduce<Decimal>((s, v) => s.plus(D(v)), D(0));
+/** Today's date where the space's people live. */
+export const today = (book: Book) => new Intl.DateTimeFormat('en-CA', { timeZone: book.space.timezone }).format(new Date());
+export const isDebt = (type: string) => type === 'credit_card';
 
-export async function audit(tx: Tx, userId: string, spaceId: string, action: string, entity: string, entityId: string | null, after: unknown) {
-  await tx.audit_logs.createMany({ data: [{ space_id: spaceId, actor_user_id: userId, action, entity, entity_id: entityId, after: after as Prisma.InputJsonValue }] });
+/** The only door through which money moves. Checked here, and again by the database when it saves. */
+export async function postAll(book: Book, postings: Posting[]): Promise<string[]> {
+  if (!postings.length) return [];
+  const changes = new Map<string, Decimal>();
+  for (const p of postings) {
+    if (p.entries.length < 2 || !total(p.entries.map((e) => e.amount)).isZero()) throw new Error(`Entries do not balance: ${p.type}`);
+    for (const e of p.entries) changes.set(e.ledgerId, (changes.get(e.ledgerId) ?? D(0)).plus(e.amount));
+  }
+  const first = await book.nextNumbers(postings.length);
+  const rows = await book.transactions.addAll(postings.map((p, i) => ({
+    number: first + i, type: p.type, description: p.description, notes: p.notes ?? null, on: p.on, currency: book.space.currency, needsReview: p.needsReview ?? false,
+    amount: dec(total(p.entries.filter((e) => e.amount.gt(0)).map((e) => e.amount))),
+    entries: p.entries.map((e) => ({ ledgerId: e.ledgerId, amount: dec(e.amount), categoryId: e.categoryId ?? null })),
+    reversesId: p.reversesId ?? null, reversedById: null, crossesSpaces: p.crossesSpaces ?? false, createdBy: book.userId, createdAt: new Date(),
+  })));
+  await book.settle(changes);
+  await book.auditLogs.addAll(rows.map((r) => ({ actorUserId: book.userId, action: r.reversesId ? 'reversed' : 'posted', entity: 'transaction', entityId: r.reversesId ?? r._id, after: { type: r.type, amount: r.amount.toString() }, at: new Date() })));
+  return rows.map((r) => r._id);
 }
+export const post = async (book: Book, posting: Posting) => (await postAll(book, [posting]))[0]!;
 
-/** The only door through which money moves. The database refuses to post anything that does not balance. */
-export async function post(tx: Tx, input: {
-  spaceId: string; userId: string; type: string; description: string; on: Date; entries: Entry[]; notes?: string; reversesId?: string; needsReview?: boolean;
-}) {
-  const total = input.entries.reduce((sum, e) => (e.amount.gt(0) ? sum.plus(e.amount) : sum), D(0));
-  const row = await tx.transactions.create({
-    data: {
-      space_id: input.spaceId, type: input.type, description: input.description, notes: input.notes, occurred_at: input.on, amount: total.toString(),
-      created_by: input.userId, reverses_id: input.reversesId, needs_review: input.needsReview ?? false,
-    },
-  });
-  await tx.transaction_entries.createMany({
-    data: input.entries.map((e) => ({ transaction_id: row.id, space_id: input.spaceId, ledger_account_id: e.ledgerId, category_id: e.categoryId ?? null, amount: e.amount.toString() })),
-  });
-  await tx.transactions.update({ where: { id: row.id }, data: { status: 'posted' } });
-  await audit(tx, input.userId, input.spaceId, input.reversesId ? 'reversed' : 'posted', 'transaction', input.reversesId ?? row.id, { type: input.type, amount: total.toString() });
-  return row.id;
-}
-
-export async function systemLedger(tx: Tx, spaceId: string, code: 'income' | 'expense' | 'opening' | 'between_spaces') {
-  const row = await tx.ledger_accounts.findFirst({ where: { space_id: spaceId, code } });
-  if (!row) throw new NotFoundException('Space not found');
-  return row.id;
-}
-export async function openAccount(tx: Tx, spaceId: string, accountId: string) {
-  const account = await tx.accounts.findFirst({ where: { id: accountId, space_id: spaceId } });
-  if (!account) throw new NotFoundException('Account not found');
+export async function openAccount(book: Book, id: string) {
+  const account = await book.accounts.get(id, 'Account not found');
   if (account.status !== 'active') throw new BadRequestException('This account is closed');
   return account;
 }
-export const isDebt = (type: string) => type === 'credit_card';
 
-export async function createAccount(tx: Tx, userId: string, spaceId: string, input: {
-  name: string; type: string; institution?: string; groupName?: string; last4?: string; opening?: string; openedOn: Date; card?: { limit: string; statementDay: number }; needsReview?: boolean;
-}) {
-  const id = crypto.randomUUID();
-  const ledger = await tx.ledger_accounts.create({ data: { space_id: spaceId, code: `account:${id}`, name: input.name, class: isDebt(input.type) ? 'liability' : 'asset' } });
-  await tx.accounts.create({
-    data: { id, space_id: spaceId, ledger_account_id: ledger.id, name: input.name, type: input.type, institution: input.institution, group_name: input.groupName, last4: input.last4, opened_on: input.openedOn, needs_review: input.needsReview ?? false },
-  });
-  if (input.card) await tx.credit_cards.create({ data: { account_id: id, space_id: spaceId, credit_limit: input.card.limit, statement_day: input.card.statementDay } });
-  const opening = D(input.opening ?? 0);
-  if (!opening.isZero()) {
-    const amount = isDebt(input.type) ? opening.neg() : opening; // a card's opening balance is what is owed
-    await post(tx, {
-      spaceId, userId, type: 'opening', description: `Opening balance: ${input.name}`, on: input.openedOn, needsReview: input.needsReview,
-      entries: [{ ledgerId: ledger.id, amount }, { ledgerId: await systemLedger(tx, spaceId, 'opening'), amount: amount.neg() }],
-    });
-  }
-  return id;
+export type NewAccount = { name: string; type: string; institution?: string; groupName?: string; last4?: string; opening?: string; openedOn: string; card?: { limit: string; statementDay: number }; needsReview?: boolean };
+/** Creates accounts with their opening balances, all in a few round trips however many there are. */
+export async function createAccounts(book: Book, list: NewAccount[]) {
+  const ids = list.map(() => randomUUID());
+  const start = await book.accounts.count();
+  await book.ledgers.addAll(list.map((a, i) => ({ _id: ids[i]!, class: isDebt(a.type) ? 'liability' as const : 'asset' as const, balance: dec(0) })));
+  await book.accounts.addAll(list.map((a, i) => ({
+    _id: ids[i]!, name: a.name, type: a.type, institution: a.institution ?? null, groupName: a.groupName ?? null, last4: a.last4 ?? null, status: 'active' as const, needsReview: a.needsReview ?? false,
+    card: a.card ? { limit: dec(a.card.limit), statementDay: a.card.statementDay } : null, openedOn: a.openedOn, createdAt: new Date(), sort: start + i,
+  })));
+  await postAll(book, list.flatMap((a, i) => {
+    const amount = isDebt(a.type) ? D(a.opening).neg() : D(a.opening); // a card's opening balance is what is owed
+    return amount.isZero() ? [] : [opening(book, ids[i]!, amount, `Opening balance: ${a.name}`, a.openedOn, a.needsReview)];
+  }));
+  return ids;
 }
+export const opening = (book: Book, accountId: string, amount: Decimal, description: string, on: string, needsReview?: boolean): Posting => ({
+  type: 'opening', description, on, needsReview, entries: [{ ledgerId: accountId, amount }, { ledgerId: systemLedger(book.space._id, 'opening'), amount: amount.neg() }],
+});
 
-export async function balances(tx: Tx, spaceId: string) {
-  const rows = await tx.account_balances.findMany({ where: { space_id: spaceId } });
-  return new Map(rows.map((r) => [r.ledger_account_id, D(r.balance)]));
-}
+export async function balances(book: Book) { return new Map((await book.ledgers.all()).map((l) => [l._id, D(l.balance)])); }

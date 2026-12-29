@@ -4,10 +4,8 @@ import {
 } from '@nestjs/common';
 import { ApiBody, ApiHeader, ApiOperation } from '@nestjs/swagger';
 import type { Request, Response } from 'express';
-import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import type { Tx } from './db.js';
-import { Prisma } from './generated/prisma/client.js';
+import { SameKeyError } from './db.js';
 
 export interface AuthedRequest extends Request { userId: string }
 
@@ -37,20 +35,6 @@ export function Doc(summary: string, body?: z.ZodType, opts: { money?: boolean }
   return applyDecorators(...parts);
 }
 
-/** Runs money-moving work once per key. The key is saved in the same database transaction as the money. */
-export async function once<T>(tx: Tx, userId: string, key: string, input: unknown, work: () => Promise<T>): Promise<T> {
-  const hash = createHash('sha256').update(JSON.stringify(input)).digest('hex');
-  const inserted = await tx.$executeRaw`insert into idempotency_keys (user_id, key, request_hash) values (${userId}::uuid, ${key}, ${hash}) on conflict do nothing`;
-  if (inserted === 0) {
-    const row = await tx.idempotency_keys.findUniqueOrThrow({ where: { user_id_key: { user_id: userId, key } } });
-    if (row.request_hash !== hash) throw new BadRequestException('This key was already used for a different request');
-    return row.response as T;
-  }
-  const result = JSON.parse(JSON.stringify(await work())) as T;
-  await tx.idempotency_keys.update({ where: { user_id_key: { user_id: userId, key } }, data: { response: result as Prisma.InputJsonValue } });
-  return result;
-}
-
 @Catch()
 export class ErrorFilter implements ExceptionFilter {
   private readonly log = new Logger('Error');
@@ -60,10 +44,8 @@ export class ErrorFilter implements ExceptionFilter {
       const body = error.getResponse();
       return res.status(error.getStatus()).json(typeof body === 'string' ? { message: body } : body);
     }
-    const text = String((error as Error)?.message ?? error);
-    if (/row-level security|permission denied/i.test(text)) return res.status(403).json({ message: 'You do not have permission to do this' });
-    if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') return res.status(404).json({ message: 'Not found' });
-    this.log.error(text, (error as Error)?.stack);
+    if (error instanceof SameKeyError) return res.status(400).json({ message: 'This key was already used for a different request' });
+    this.log.error((error as Error)?.stack ?? String(error));
     return res.status(500).json({ message: 'Something went wrong. Nothing was saved.' });
   }
 }

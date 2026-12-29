@@ -1,10 +1,10 @@
 import { BadRequestException, Body, Controller, Inject, Param, Post } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
+import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { Db } from './db.js';
-import { Doc, IdempotencyKey, UserId, Zod, day, id, month, name, once } from './http.js';
-import { D, audit, createAccount, monthStart, post, systemLedger, text } from './ledger.js';
-import { requirePermission } from './money.js';
+import { Doc, IdempotencyKey, UserId, Zod, day, id, month, name } from './http.js';
+import { D, createAccounts, dec, opening, postAll, text, total } from './ledger.js';
 
 const exact = z.string().regex(/^-?\d{1,13}(\.\d{1,4})?$/);
 const positive = exact.refine((v) => Number(v) > 0);
@@ -28,46 +28,35 @@ export class ImportController {
   constructor(@Inject(Db) private readonly db: Db) {}
   @Post() @Doc('Start a new space from an existing record', ImportFile, { money: true })
   run(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @IdempotencyKey() key: string, @Body(new Zod(ImportFile)) file: z.infer<typeof ImportFile>) {
-    return this.db.asUser(userId, (tx) => once(tx, userId, key, [spaceId, file], async () => {
-      await requirePermission(tx, spaceId, 'accounts.manage');
-      if (await tx.accounts.count({ where: { space_id: spaceId } })) throw new BadRequestException('This space already has accounts. Import only works on an empty one.');
-      const asOf = new Date(file.asOf);
-      const opening = await systemLedger(tx, spaceId, 'opening');
-      const accountIds = new Map<string, string>();
+    return this.db.write(userId, spaceId, 'accounts.manage', async (book) => {
+      await book.nextNumbers(0); // two imports at once cannot both find the space empty
+      if (await book.accounts.count()) throw new BadRequestException('This space already has accounts. Import only works on an empty one.');
       for (const a of file.accounts) {
-        const accountId = await createAccount(tx, userId, spaceId, { ...a, opening: a.history.length ? undefined : a.opening, openedOn: asOf });
-        accountIds.set(a.key, accountId);
-        if (!a.history.length) continue;
-        const { ledger_account_id } = await tx.accounts.findUniqueOrThrow({ where: { id: accountId } });
-        for (const h of a.history) {
-          const amount = D(h.amount);
-          if (amount.isZero()) continue;
-          await post(tx, { spaceId, userId, type: 'opening', description: h.description, on: new Date(h.on), needsReview: a.needsReview, entries: [{ ledgerId: ledger_account_id, amount }, { ledgerId: opening, amount: amount.neg() }] });
-        }
-        if (a.opening) {
-          const total = a.history.reduce((s, h) => s.plus(h.amount), D(0));
-          if (!total.eq(a.opening)) throw new BadRequestException(`${a.name}: entries add up to ${text(total)}, but the total says ${text(a.opening)}`);
-        }
+        const sum = total(a.history.map((h) => h.amount));
+        if (a.history.length && a.opening && !sum.eq(a.opening)) throw new BadRequestException(`${a.name}: entries add up to ${text(sum)}, but the total says ${text(a.opening)}`);
       }
-      for (const p of file.pots) {
-        const pot = await tx.savings_goals.create({ data: { space_id: spaceId, name: p.name, group_name: p.groupName, needs_review: p.needsReview } });
-        await tx.savings_movements.createMany({ data: [{ space_id: spaceId, goal_id: pot.id, kind: 'opening', amount: p.amount, reason: 'Imported', created_by: userId }] });
-      }
-      if (file.expected.length) await tx.expected_money.createMany({ data: file.expected.map((e) => ({ space_id: spaceId, name: e.name, group_name: e.groupName, kind: e.kind, amount: e.amount, due_on: e.dueOn && new Date(e.dueOn), needs_review: e.needsReview })) });
-      const categories = await tx.transaction_categories.findMany({ where: { space_id: spaceId } });
-      const planIds = new Map<string, string>();
-      for (const [sort, i] of file.plan.entries()) {
-        const row = await tx.plan_items.create({ data: { space_id: spaceId, section: i.section, name: i.name, kind: i.kind, pay_method: i.payMethod, amount: i.amount, sort, category_id: categories.find((c) => c.name === i.category)?.id } });
-        planIds.set(i.key, row.id);
-        if (i.paid.length) await tx.plan_payments.createMany({ data: i.paid.map((p) => ({ space_id: spaceId, plan_item_id: row.id, month: monthStart(p.month), amount: p.amount, planned_amount: i.amount, paid_on: p.on && new Date(p.on), imported: true, created_by: userId })) });
-      }
-      for (const c of file.commitments) {
-        const row = await tx.commitments.create({ data: { space_id: spaceId, name: c.name, kind: c.kind, starts_on: new Date(c.startsOn), ends_on: new Date(c.endsOn), monthly_amount: c.monthly, instalments: c.instalments, paid_before: c.paidBefore, payout_amount: c.payout, needs_review: c.needsReview, plan_item_id: c.planKey && planIds.get(c.planKey), account_id: c.accountKey && accountIds.get(c.accountKey) } });
-        if (c.payments.length) await tx.commitment_payments.createMany({ data: c.payments.map((p) => ({ space_id: spaceId, commitment_id: row.id, due_on: new Date(p.on), amount_paid: p.amount })) });
-      }
+      const ids = await createAccounts(book, file.accounts.map((a) => ({ ...a, opening: a.history.length ? undefined : a.opening, openedOn: file.asOf })));
+      const accountId = new Map(file.accounts.map((a, i) => [a.key, ids[i]!]));
+      await postAll(book, file.accounts.flatMap((a, i) => a.history.filter((h) => !D(h.amount).isZero()).map((h) => opening(book, ids[i]!, D(h.amount), h.description, h.on, a.needsReview))));
+
+      const by = { createdBy: userId, createdAt: new Date() };
+      const pots = await book.pots.addAll(file.pots.map((p, sort) => ({ name: p.name, groupName: p.groupName ?? null, target: null, targetDate: null, needsReview: p.needsReview, archivedAt: null, createdAt: by.createdAt, sort, rev: 0 })));
+      await book.movements.addAll(file.pots.map((p, i) => ({ potId: pots[i]!._id, kind: 'opening' as const, amount: dec(p.amount), reason: 'Imported', ...by })));
+      await book.expected.addAll(file.expected.map((e) => ({ name: e.name, groupName: e.groupName ?? null, kind: e.kind, amount: dec(e.amount), dueOn: e.dueOn ?? null, needsReview: e.needsReview })));
+
+      const categories = await book.categories.all();
+      const plan = file.plan.map((i) => ({ ...i, _id: randomUUID() }));
+      await book.planItems.addAll(plan.map((i, sort) => ({ _id: i._id, section: i.section, name: i.name, kind: i.kind, payMethod: i.payMethod ?? null, amount: dec(i.amount), categoryId: categories.find((c) => c.name === i.category)?._id ?? null, potId: null, sort, archivedAt: null, rev: 0 })));
+      await book.planPayments.addAll(plan.flatMap((i) => i.paid.map((p) => ({ planItemId: i._id, month: p.month, amount: dec(p.amount), planned: dec(i.amount), paidOn: p.on ?? null, transactionId: null, movementId: null, imported: true, reversed: false, ...by }))));
+
+      const commitments = await book.commitments.addAll(file.commitments.map((c) => ({
+        name: c.name, kind: c.kind, startsOn: c.startsOn, endsOn: c.endsOn, monthly: dec(c.monthly), instalments: c.instalments, paidBefore: c.paidBefore, payout: c.payout ? dec(c.payout) : null, needsReview: c.needsReview,
+        planItemId: plan.find((i) => i.key === c.planKey)?._id ?? null, accountId: accountId.get(c.accountKey ?? '') ?? null,
+      })));
+      await book.commitmentPayments.addAll(file.commitments.flatMap((c, i) => c.payments.map((p) => ({ commitmentId: commitments[i]!._id, dueOn: p.on, amount: dec(p.amount), transactionId: null, reversed: false }))));
       const counts = { accounts: file.accounts.length, pots: file.pots.length, planLines: file.plan.length, commitments: file.commitments.length, historyRows: file.accounts.reduce((n, a) => n + a.history.length, 0) };
-      await audit(tx, userId, spaceId, 'imported', 'space', spaceId, counts);
+      await book.audit('imported', 'space', spaceId, counts);
       return counts;
-    }));
+    }, { key, input: ['import', file] });
   }
 }

@@ -1,9 +1,10 @@
-import { BadRequestException, Body, Controller, ForbiddenException, Get, Inject, NotFoundException, Param, Post, Query } from '@nestjs/common';
+import { BadRequestException, Body, Controller, Get, Inject, Param, Post, Query } from '@nestjs/common';
 import { ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
-import { Db, type Tx } from './db.js';
-import { Doc, IdempotencyKey, UserId, Zod, day, id, money, month, name, once } from './http.js';
-import { D, audit, balances, createAccount, isDebt, monthStart, openAccount, post, systemLedger, text, type Entry } from './ledger.js';
+import { Db, type Book } from './db.js';
+import { Doc, IdempotencyKey, UserId, Zod, day, id, money, month, name } from './http.js';
+import { D, balances, createAccounts, dec, isDebt, openAccount, post, text, today, total, type Entry } from './ledger.js';
+import { systemLedger } from './spaces.js';
 
 const TYPES = ['cash', 'savings', 'current', 'credit_card', 'wallet', 'investment', 'owed_to_us', 'committee', 'other'] as const;
 const NewAccount = z.object({
@@ -23,31 +24,27 @@ const Month = z.object({ month });
 const Allot = z.object({ memberId: id, amount: money, accountId: id, note: z.string().trim().max(200).optional(), on: day });
 const AcceptMoney = z.object({ accountId: id });
 
-export async function requirePermission(tx: Tx, spaceId: string, code: string) {
-  const [row] = await tx.$queryRaw<{ ok: boolean }[]>`select (owner_user_id = current_user_id() or (kind = 'family' and member_can(family_id, ${code}))) as ok from spaces where id = ${spaceId}::uuid`;
-  if (!row) throw new NotFoundException('Space not found');
-  if (!row.ok) throw new ForbiddenException('You do not have permission to do this');
-}
+/** The month `by` months away from `month`. */
+const shift = (month: string, by: number) => new Date(Date.UTC(Number(month.slice(0, 4)), Number(month.slice(5)) - 1 + by, 1)).toISOString().slice(0, 7);
 
-export async function record(tx: Tx, userId: string, spaceId: string, input: z.infer<typeof NewTransaction>) {
+async function record(book: Book, input: z.infer<typeof NewTransaction>) {
   const amount = D(input.amount);
-  const account = await openAccount(tx, spaceId, input.accountId);
+  const account = await openAccount(book, input.accountId);
   const entries: Entry[] = [];
   let type: string = input.kind;
   if (input.kind === 'transfer') {
-    const to = await openAccount(tx, spaceId, input.toAccountId);
-    if (to.id === account.id) throw new BadRequestException('Choose two different accounts');
+    const to = await openAccount(book, input.toAccountId);
+    if (to._id === account._id) throw new BadRequestException('Choose two different accounts');
     if (isDebt(to.type)) type = 'card_payment'; // pays off a debt, so it is never a second expense
     else if (to.type === 'committee' || account.type === 'committee') type = 'committee';
-    entries.push({ ledgerId: to.ledger_account_id, amount }, { ledgerId: account.ledger_account_id, amount: amount.neg() });
+    entries.push({ ledgerId: to._id, amount }, { ledgerId: account._id, amount: amount.neg() });
   } else {
-    const category = await tx.transaction_categories.findFirst({ where: { id: input.categoryId, space_id: spaceId, kind: input.kind } });
+    const category = await book.categories.one({ _id: input.categoryId, kind: input.kind });
     if (!category) throw new BadRequestException('Choose a category');
-    const other = await systemLedger(tx, spaceId, input.kind);
     const sign = input.kind === 'expense' ? 1 : -1;
-    entries.push({ ledgerId: other, amount: amount.times(sign), categoryId: category.id }, { ledgerId: account.ledger_account_id, amount: amount.times(-sign) });
+    entries.push({ ledgerId: systemLedger(book.space._id, input.kind), amount: amount.times(sign), categoryId: category._id }, { ledgerId: account._id, amount: amount.times(-sign) });
   }
-  return post(tx, { spaceId, userId, type, description: input.description, notes: input.notes, on: new Date(`${input.on}T00:00:00Z`), entries });
+  return post(book, { type, description: input.description, notes: input.notes, on: input.on, entries });
 }
 
 @ApiTags('Money') @Controller('spaces/:spaceId')
@@ -56,141 +53,141 @@ export class MoneyController {
 
   @Get('accounts') @Doc('Accounts with balances')
   accounts(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string) {
-    return this.db.asUser(userId, async (tx) => {
-      const [rows, bal] = [await tx.accounts.findMany({ where: { space_id: spaceId }, include: { credit_cards: true }, orderBy: [{ created_at: 'asc' }] }), await balances(tx, spaceId)];
+    return this.db.read(userId, spaceId, async (book) => {
+      const [rows, bal] = await Promise.all([book.accounts.all({}, { sort: { sort: 1 } }), balances(book)]);
       return rows.map((a) => {
-        const raw = bal.get(a.ledger_account_id) ?? D(0);
+        const raw = bal.get(a._id) ?? D(0);
         const debt = isDebt(a.type);
         const shown = debt ? raw.neg() : raw;
         return {
-          id: a.id, name: a.name, type: a.type, institution: a.institution, groupName: a.group_name, last4: a.last4, status: a.status, needsReview: a.needs_review, isDebt: debt, balance: text(shown),
-          card: a.credit_cards && { limit: text(a.credit_cards.credit_limit), available: text(D(a.credit_cards.credit_limit).minus(shown)), statementDay: a.credit_cards.statement_day },
+          id: a._id, name: a.name, type: a.type, institution: a.institution, groupName: a.groupName, last4: a.last4, status: a.status, needsReview: a.needsReview, isDebt: debt, balance: text(shown),
+          card: a.card && { limit: text(a.card.limit), available: text(D(a.card.limit).minus(shown)), statementDay: a.card.statementDay },
         };
       });
     });
   }
   @Post('accounts') @Doc('Add an account', NewAccount, { money: true })
   addAccount(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @IdempotencyKey() key: string, @Body(new Zod(NewAccount)) body: z.infer<typeof NewAccount>) {
-    return this.db.asUser(userId, (tx) => once(tx, userId, key, [spaceId, body], async () => {
-      await requirePermission(tx, spaceId, 'accounts.manage');
-      return { id: await createAccount(tx, userId, spaceId, { ...body, openedOn: new Date(body.openedOn) }) };
-    }));
+    return this.db.write(userId, spaceId, 'accounts.manage', async (book) => ({ id: (await createAccounts(book, [body]))[0]! }), { key, input: ['account', body] });
   }
   @Get('categories') @Doc('Categories')
   categories(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string) {
-    return this.db.asUser(userId, (tx) => tx.transaction_categories.findMany({ where: { space_id: spaceId, archived_at: null }, select: { id: true, name: true, kind: true }, orderBy: { name: 'asc' } }));
+    return this.db.read(userId, spaceId, async (book) => (await book.categories.all({ archivedAt: null }, { sort: { name: 1 } })).map((c) => ({ id: c._id, name: c.name, kind: c.kind })));
   }
   @Post('categories') @Doc('Add a category', NewCategory)
   addCategory(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @Body(new Zod(NewCategory)) body: z.infer<typeof NewCategory>) {
-    return this.db.asUser(userId, async (tx) => {
-      await requirePermission(tx, spaceId, 'budgets.manage');
-      return tx.transaction_categories.create({ data: { ...body, space_id: spaceId }, select: { id: true, name: true, kind: true } });
-    });
+    return this.db.write(userId, spaceId, 'budgets.manage', async (book) => ({ id: (await book.categories.add({ ...body, archivedAt: null }))._id, ...body }));
   }
 
   @Get('transactions') @Doc('Transactions, newest first')
   list(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @Query(new Zod(List)) q: z.infer<typeof List>) {
-    return this.db.asUser(userId, async (tx) => {
-      const start = q.month ? monthStart(q.month) : undefined;
-      const end = start && new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
-      const account = q.accountId ? await tx.accounts.findFirst({ where: { id: q.accountId, space_id: spaceId } }) : undefined;
-      const rows = await tx.transactions.findMany({
-        where: {
-          space_id: spaceId, status: 'posted', occurred_at: start && { gte: start, lt: end }, number: q.before ? { lt: BigInt(q.before) } : undefined,
-          description: q.q ? { contains: q.q, mode: 'insensitive' } : undefined, transaction_entries: account ? { some: { ledger_account_id: account.ledger_account_id } } : undefined,
-        },
-        include: { transaction_entries: { include: { ledger_accounts: { include: { accounts: true } }, transaction_categories: true } }, other_transactions: { select: { id: true } } },
-        orderBy: { number: 'desc' }, take: q.limit,
-      });
+    return this.db.read(userId, spaceId, async (book) => {
+      const [rows, accounts, categories] = await Promise.all([
+        book.transactions.all({
+          ...(q.month && { on: { $gte: `${q.month}-01`, $lte: `${q.month}-31` } }), ...(q.before && { number: { $lt: q.before } }), ...(q.accountId && { 'entries.ledgerId': q.accountId }),
+          ...(q.q && { description: { $regex: q.q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } }),
+        }, { sort: { number: -1 }, limit: q.limit }),
+        book.accounts.all(), book.categories.all(),
+      ]);
+      const accountName = new Map(accounts.map((a) => [a._id, a.name]));
+      const categoryName = new Map(categories.map((c) => [c._id, c.name]));
       return rows.map((t) => {
-        const accounts = t.transaction_entries.filter((e) => e.ledger_accounts.accounts);
+        const own = t.entries.filter((e) => accountName.has(e.ledgerId));
+        const nameWhere = (pick: (amount: ReturnType<typeof D>) => boolean) => accountName.get(own.find((e) => pick(D(e.amount)))?.ledgerId ?? '') ?? null;
         return {
-          id: t.id, number: Number(t.number), type: t.type, description: t.description, notes: t.notes, on: t.occurred_at.toISOString().slice(0, 10), amount: text(t.amount), needsReview: t.needs_review,
-          category: t.transaction_entries.find((e) => e.transaction_categories)?.transaction_categories?.name ?? null,
-          from: accounts.find((e) => D(e.amount).lt(0))?.ledger_accounts.accounts?.name ?? null, to: accounts.find((e) => D(e.amount).gt(0))?.ledger_accounts.accounts?.name ?? null,
-          reversed: t.other_transactions !== null, isReversal: t.reverses_id !== null,
+          id: t._id, number: t.number, type: t.type, description: t.description, notes: t.notes, on: t.on, amount: text(t.amount), needsReview: t.needsReview,
+          category: categoryName.get(t.entries.find((e) => e.categoryId)?.categoryId ?? '') ?? null, from: nameWhere((a) => a.lt(0)), to: nameWhere((a) => a.gt(0)),
+          reversed: t.reversedById !== null, isReversal: t.reversesId !== null,
         };
       });
     });
   }
   @Post('transactions') @Doc('Record an expense, income or transfer', NewTransaction, { money: true })
   add(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @IdempotencyKey() key: string, @Body(new Zod(NewTransaction)) body: z.infer<typeof NewTransaction>) {
-    return this.db.asUser(userId, (tx) => once(tx, userId, key, [spaceId, body], async () => ({ id: await record(tx, userId, spaceId, body) })));
+    return this.db.write(userId, spaceId, 'transactions.create', async (book) => ({ id: await record(book, body) }), { key, input: ['transaction', body] });
   }
   @Post('transactions/:id/reverse') @Doc('Undo a transaction with an opposite one', Reverse, { money: true })
   reverse(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @Param('id', new Zod(id)) txId: string, @IdempotencyKey() key: string, @Body(new Zod(Reverse)) body: z.infer<typeof Reverse>) {
-    return this.db.asUser(userId, (tx) => once(tx, userId, key, [spaceId, txId, body], async () => {
-      await requirePermission(tx, spaceId, 'transactions.reverse');
-      const old = await tx.transactions.findFirst({ where: { id: txId, space_id: spaceId, status: 'posted' }, include: { transaction_entries: true, other_transactions: true, savings_movements: true, transfers_transfers_from_transaction_idTotransactions: true, transfers_transfers_to_transaction_idTotransactions: true } });
-      if (!old) throw new NotFoundException('Transaction not found');
-      if (old.other_transactions) throw new BadRequestException('This was already reversed');
-      if (old.reverses_id) throw new BadRequestException('A reversal cannot itself be reversed. Record it again instead.');
-      if (old.transfers_transfers_from_transaction_idTotransactions || old.transfers_transfers_to_transaction_idTotransactions) throw new BadRequestException('Money sent between family and personal cannot be reversed from one side. Send it back instead.');
-      const newId = await post(tx, {
-        spaceId, userId, type: 'reversal', description: `Reversed: ${old.description}`, notes: body.reason, on: new Date(), reversesId: old.id,
-        entries: old.transaction_entries.map((e) => ({ ledgerId: e.ledger_account_id, amount: D(e.amount).neg(), categoryId: e.category_id })),
+    return this.db.write(userId, spaceId, 'transactions.reverse', async (book) => {
+      const old = await book.transactions.get(txId, 'Transaction not found');
+      if (old.reversedById) throw new BadRequestException('This was already reversed');
+      if (old.reversesId) throw new BadRequestException('A reversal cannot itself be reversed. Record it again instead.');
+      if (old.crossesSpaces) throw new BadRequestException('Money sent between family and personal cannot be reversed from one side. Send it back instead.');
+      const newId = await post(book, {
+        type: 'reversal', description: `Reversed: ${old.description}`, notes: body.reason, on: today(book), reversesId: old._id,
+        entries: old.entries.map((e) => ({ ledgerId: e.ledgerId, amount: D(e.amount).neg(), categoryId: e.categoryId })),
       });
-      for (const m of old.savings_movements) await tx.savings_movements.createMany({ data: [{ space_id: spaceId, goal_id: m.goal_id, kind: 'correction', amount: D(m.amount).neg().toString(), reason: body.reason, transaction_id: newId, created_by: userId }] });
+      if (!(await book.markReversed(old._id, newId))) throw new BadRequestException('This was already reversed');
+      await book.planPayments.set({ transactionId: old._id }, { reversed: true });
+      await book.commitmentPayments.set({ transactionId: old._id }, { reversed: true });
       return { id: newId };
-    }));
+    }, { key, input: ['reverse', txId, body] });
   }
 
   @Get('summary') @Doc('Totals for a month')
   summary(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @Query(new Zod(Month)) q: z.infer<typeof Month>) {
-    return this.db.asUser(userId, async (tx) => {
-      await requirePermission(tx, spaceId, 'finance.view');
-      const start = monthStart(q.month);
-      const first = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() - 5, 1));
-      const end = new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + 1, 1));
-      const flow = await tx.$queryRaw<{ m: string; code: string; total: string }[]>`
-        select to_char(t.occurred_at at time zone 'UTC', 'YYYY-MM') m, l.code, sum(e.amount)::text total from transaction_entries e
-        join transactions t on t.id = e.transaction_id join ledger_accounts l on l.id = e.ledger_account_id
-        where e.space_id = ${spaceId}::uuid and t.status = 'posted' and l.code in ('income','expense') and t.occurred_at >= ${first} and t.occurred_at < ${end} group by 1, 2`;
-      const cats = await tx.$queryRaw<{ name: string; total: string }[]>`
-        select c.name, sum(e.amount)::text total from transaction_entries e join transactions t on t.id = e.transaction_id join transaction_categories c on c.id = e.category_id
-        where e.space_id = ${spaceId}::uuid and t.status = 'posted' and c.kind = 'expense' and t.occurred_at >= ${start} and t.occurred_at < ${end} group by 1 having sum(e.amount) <> 0 order by sum(e.amount) desc`;
-      const [accounts, bal] = [await tx.accounts.findMany({ where: { space_id: spaceId } }), await balances(tx, spaceId)];
-      const sum = (pick: (type: string) => boolean) => accounts.filter((a) => pick(a.type)).reduce((s, a) => s.plus(bal.get(a.ledger_account_id) ?? 0), D(0));
-      const at = (m: string, code: string) => D(flow.find((f) => f.m === m && f.code === code)?.total ?? 0).times(code === 'income' ? -1 : 1);
-      const months = Array.from({ length: 6 }, (_, i) => new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + i, 1)).toISOString().slice(0, 7));
+    return this.db.read(userId, spaceId, async (book) => {
+      const months = [-5, -4, -3, -2, -1, 0].map((by) => shift(q.month, by));
+      const [income, expense] = [systemLedger(spaceId, 'income'), systemLedger(spaceId, 'expense')];
+      const [flow, cats, categories, accounts, bal] = await Promise.all([
+        book.transactions.sum<{ _id: { month: string; ledger: string }; total: string }>({ on: { $gte: `${months[0]}-01`, $lte: `${q.month}-31` } }, [
+          { $unwind: '$entries' }, { $match: { 'entries.ledgerId': { $in: [income, expense] } } },
+          { $group: { _id: { month: { $substrBytes: ['$on', 0, 7] }, ledger: '$entries.ledgerId' }, total: { $sum: '$entries.amount' } } }, { $set: { total: { $toString: '$total' } } },
+        ]),
+        book.transactions.sum<{ _id: string; total: string }>({ on: { $gte: `${q.month}-01`, $lte: `${q.month}-31` } }, [
+          { $unwind: '$entries' }, { $match: { 'entries.ledgerId': expense } }, { $group: { _id: '$entries.categoryId', total: { $sum: '$entries.amount' } } },
+          { $match: { total: { $ne: 0 } } }, { $sort: { total: -1 } }, { $set: { total: { $toString: '$total' } } },
+        ]),
+        book.categories.all(), book.accounts.all(), balances(book),
+      ]);
+      const sum = (pick: (type: string) => boolean) => accounts.filter((a) => pick(a.type)).reduce((s, a) => s.plus(bal.get(a._id) ?? 0), D(0));
+      const at = (m: string, ledger: string) => text(D(flow.find((f) => f._id.month === m && f._id.ledger === ledger)?.total).times(ledger === income ? -1 : 1));
       return {
-        income: text(at(q.month, 'income')), expense: text(at(q.month, 'expense')),
+        income: at(q.month, income), expense: at(q.month, expense),
         available: text(sum((t) => ['cash', 'savings', 'current', 'wallet', 'other'].includes(t))), owedToUs: text(sum((t) => t === 'owed_to_us')), committees: text(sum((t) => t === 'committee')),
         investments: text(sum((t) => t === 'investment')), cardsDue: text(sum(isDebt).neg()), netWorth: text(sum((t) => t !== 'savings_used')),
-        months: months.map((m) => ({ month: m, income: text(at(m, 'income')), expense: text(at(m, 'expense')) })), categories: cats.map((c) => ({ name: c.name, amount: text(c.total) })),
+        months: months.map((m) => ({ month: m, income: at(m, income), expense: at(m, expense) })), categories: cats.map((c) => ({ name: categories.find((x) => x._id === c._id)?.name ?? 'Other', amount: text(c.total) })),
       };
+    });
+  }
+
+  @Get('check') @Doc('Adds up every entry again and compares it with the stored balances')
+  check(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string) {
+    return this.db.read(userId, spaceId, async (book) => {
+      const [bal, sums] = await Promise.all([balances(book), book.transactions.sum<{ _id: string; total: string }>({}, [{ $unwind: '$entries' }, { $group: { _id: '$entries.ledgerId', total: { $sum: '$entries.amount' } } }, { $set: { total: { $toString: '$total' } } }])]);
+      const added = new Map(sums.map((s) => [s._id, D(s.total)]));
+      const wrong = [...bal].filter(([ledger, b]) => !b.eq(added.get(ledger) ?? 0)).map(([ledger]) => ledger);
+      return { ok: wrong.length === 0 && total([...bal.values()]).isZero() && sums.every((s) => bal.has(s._id)), ledgers: bal.size, wrong };
     });
   }
 
   @Post('allotments') @Doc("Give a member family money for their personal use. The family sees the amount given, never how it is spent.", Allot, { money: true })
   allot(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @IdempotencyKey() key: string, @Body(new Zod(Allot)) body: z.infer<typeof Allot>) {
-    return this.db.asUser(userId, (tx) => once(tx, userId, key, [spaceId, body], async () => {
-      await requirePermission(tx, spaceId, 'withdrawals.approve');
-      const from = await openAccount(tx, spaceId, body.accountId);
-      const [to] = await tx.$queryRaw<{ space: string | null; name: string }[]>`select member_personal_space(${body.memberId}::uuid, ${spaceId}::uuid) space, display_name as name from family_members where id = ${body.memberId}::uuid`;
-      if (!to?.space) throw new BadRequestException('This person needs to join with their own login first');
+    return this.db.write(userId, spaceId, 'withdrawals.approve', async (book) => {
+      const from = await openAccount(book, body.accountId);
+      const to = await book.personalSpaceOf(body.memberId);
+      if (!to.spaceId) throw new BadRequestException('This person needs to join with their own login first');
       const amount = D(body.amount);
-      const txId = await post(tx, { spaceId, userId, type: 'transfer', description: `Allotted to ${to.name}`, notes: body.note, on: new Date(body.on), entries: [{ ledgerId: await systemLedger(tx, spaceId, 'between_spaces'), amount }, { ledgerId: from.ledger_account_id, amount: amount.neg() }] });
-      await tx.transfers.createMany({ data: [{ kind: 'allotment', from_space_id: spaceId, to_space_id: to.space, amount: amount.toString(), from_transaction_id: txId, status: 'awaiting_recipient' }] });
+      const txId = await post(book, { type: 'transfer', description: `Allotted to ${to.name}`, notes: body.note, on: body.on, crossesSpaces: true, entries: [{ ledgerId: systemLedger(spaceId, 'between_spaces'), amount }, { ledgerId: from._id, amount: amount.neg() }] });
+      await book.send({ kind: 'allotment', toSpaceId: to.spaceId, amount: dec(amount), fromTransactionId: txId });
       return { id: txId };
-    }));
+    }, { key, input: ['allot', body] });
   }
   @Get('incoming') @Doc('Money sent to you that you have not placed in an account yet')
   incoming(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string) {
-    return this.db.asUser(userId, async (tx) => (await tx.transfers.findMany({ where: { to_space_id: spaceId, status: 'awaiting_recipient' }, orderBy: { created_at: 'asc' } })).map((t) => ({ id: t.id, kind: t.kind, amount: text(t.amount), on: t.created_at })));
+    return this.db.read(userId, spaceId, async (book) => (await book.waiting()).map((t) => ({ id: t._id, kind: t.kind, amount: text(t.amount), on: t.createdAt })));
   }
   @Post('incoming/:id/accept') @Doc('Place received money in one of your accounts', AcceptMoney, { money: true })
   accept(@UserId() userId: string, @Param('spaceId', new Zod(id)) spaceId: string, @Param('id', new Zod(id)) transferId: string, @IdempotencyKey() key: string, @Body(new Zod(AcceptMoney)) body: z.infer<typeof AcceptMoney>) {
-    return this.db.asUser(userId, (tx) => once(tx, userId, key, [spaceId, transferId, body], async () => {
-      const account = await openAccount(tx, spaceId, body.accountId);
-      const claimed = await tx.transfers.updateMany({ where: { id: transferId, to_space_id: spaceId, status: 'awaiting_recipient' }, data: { status: 'complete' } });
-      if (claimed.count === 0) throw new BadRequestException('This was already accepted');
-      const transfer = await tx.transfers.findUniqueOrThrow({ where: { id: transferId } });
+    return this.db.write(userId, spaceId, 'transactions.create', async (book) => {
+      const account = await openAccount(book, body.accountId);
+      const transfer = (await book.waiting()).find((t) => t._id === transferId);
+      if (!transfer) throw new BadRequestException('This was already accepted');
       const amount = D(transfer.amount);
-      const txId = await post(tx, { spaceId, userId, type: 'transfer', description: 'Received from family', on: new Date(), entries: [{ ledgerId: account.ledger_account_id, amount }, { ledgerId: await systemLedger(tx, spaceId, 'between_spaces'), amount: amount.neg() }] });
-      await tx.transfers.update({ where: { id: transferId }, data: { to_transaction_id: txId } });
-      await audit(tx, userId, spaceId, 'accepted', 'transfer', transferId, { amount: amount.toString() });
+      const txId = await post(book, { type: 'transfer', description: 'Received from family', on: today(book), crossesSpaces: true, entries: [{ ledgerId: account._id, amount }, { ledgerId: systemLedger(spaceId, 'between_spaces'), amount: amount.neg() }] });
+      if (!(await book.claim(transferId, txId))) throw new BadRequestException('This was already accepted');
+      await book.audit('accepted', 'transfer', transferId, { amount: amount.toString() });
       return { id: txId };
-    }));
+    }, { key, input: ['accept', transferId, body] });
   }
 }

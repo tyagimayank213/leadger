@@ -7,6 +7,7 @@ import { ApiTags } from '@nestjs/swagger';
 import { hash, verify } from '@node-rs/argon2';
 import type { Request, Response } from 'express';
 import { SignJWT, jwtVerify } from 'jose';
+import { MongoServerError } from 'mongodb';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { config } from './config.js';
@@ -56,55 +57,61 @@ export class AuthService {
   constructor(@Inject(Db) private readonly db: Db) {}
 
   async register(input: z.infer<typeof Register>) {
-    const password_hash = await hash(input.password);
-    if (await this.db.system.users.findUnique({ where: { email: input.email } })) throw new ConflictException('An account with this email already exists');
-    const user = await this.db.system.$transaction(async (tx) => {
-      const created = await tx.users.create({ data: { email: input.email, full_name: input.fullName, password_hash } });
-      await createSpace(tx, { kind: 'personal', owner_user_id: created.id });
-      return created;
-    });
-    return this.issue(user.id, randomUUID());
+    const passwordHash = await hash(input.password);
+    const _id = randomUUID();
+    try {
+      await this.db.transaction(async (session) => {
+        await this.db.raw('users').insertOne({ _id, email: input.email, fullName: input.fullName, passwordHash, failedLogins: 0, lockedUntil: null, isSuperAdmin: false, status: 'active', createdAt: new Date() }, { session });
+        await createSpace(this.db, session, { ownerUserId: _id });
+      });
+    } catch (e) {
+      if (e instanceof MongoServerError && e.code === 11000) throw new ConflictException('An account with this email already exists');
+      throw e;
+    }
+    return this.issue(_id, randomUUID());
   }
 
   async login(input: z.infer<typeof Login>) {
-    const user = await this.db.system.users.findUnique({ where: { email: input.email } });
-    const ok = await verify(user?.password_hash ?? (await dummyHash), input.password);
-    if (user?.locked_until && user.locked_until > new Date()) throw new HttpException('Too many wrong passwords. Try again in 15 minutes.', 429);
+    const users = this.db.raw('users');
+    const user = await users.findOne({ email: input.email });
+    const ok = await verify(user?.passwordHash ?? (await dummyHash), input.password);
+    if (user?.lockedUntil && user.lockedUntil > new Date()) throw new HttpException('Too many wrong passwords. Try again in 15 minutes.', 429);
     if (!user || !ok) {
       if (user) {
-        const failed = user.failed_logins + 1;
-        await this.db.system.users.update({ where: { id: user.id }, data: failed >= 8 ? { failed_logins: 0, locked_until: new Date(Date.now() + 15 * 60_000) } : { failed_logins: failed } });
+        const now = await users.findOneAndUpdate({ _id: user._id }, { $inc: { failedLogins: 1 } }, { returnDocument: 'after' });
+        if (now && now.failedLogins >= 8) await users.updateOne({ _id: user._id }, { $set: { failedLogins: 0, lockedUntil: new Date(Date.now() + 15 * 60_000) } });
       }
       throw new UnauthorizedException('The email or password is wrong');
     }
     if (user.status !== 'active') throw new UnauthorizedException('This account is not active');
-    await this.db.system.users.update({ where: { id: user.id }, data: { failed_logins: 0, locked_until: null } });
-    return this.issue(user.id, randomUUID());
+    if (user.failedLogins || user.lockedUntil) await users.updateOne({ _id: user._id }, { $set: { failedLogins: 0, lockedUntil: null } });
+    return this.issue(user._id, randomUUID());
   }
 
   async refresh(token?: string) {
     if (!token) throw new UnauthorizedException('Please sign in');
-    const session = await this.db.system.user_sessions.findUnique({ where: { refresh_token_hash: sha(token) }, include: { users: true } });
-    if (!session || session.revoked_at || session.expires_at < new Date() || session.users.status !== 'active') throw new UnauthorizedException('Please sign in again');
-    const claimed = await this.db.system.user_sessions.updateMany({ where: { id: session.id, rotated_at: null }, data: { rotated_at: new Date() } });
-    if (claimed.count === 0) { // an old token was used again: someone may have copied it, so end every session in the chain
-      await this.db.system.user_sessions.updateMany({ where: { family_token: session.family_token }, data: { revoked_at: new Date() } });
+    const sessions = this.db.raw('user_sessions');
+    const session = await sessions.findOne({ tokenHash: sha(token) });
+    const user = session && (await this.db.raw('users').findOne({ _id: session.userId }));
+    if (!session || session.revokedAt || session.expiresAt < new Date() || user?.status !== 'active') throw new UnauthorizedException('Please sign in again');
+    const claimed = await sessions.updateOne({ _id: session._id, rotatedAt: null }, { $set: { rotatedAt: new Date() } });
+    if (claimed.matchedCount === 0) { // an old token was used again: someone may have copied it, so end every session in the chain
+      await sessions.updateMany({ chain: session.chain }, { $set: { revokedAt: new Date() } });
       throw new UnauthorizedException('Please sign in again');
     }
-    return this.issue(session.user_id, session.family_token);
+    return this.issue(session.userId, session.chain);
   }
 
   async logout(token?: string) {
     if (!token) return;
-    const session = await this.db.system.user_sessions.findUnique({ where: { refresh_token_hash: sha(token) } });
-    if (session) await this.db.system.user_sessions.updateMany({ where: { family_token: session.family_token }, data: { revoked_at: new Date() } });
+    const sessions = this.db.raw('user_sessions');
+    const session = await sessions.findOne({ tokenHash: sha(token) });
+    if (session) await sessions.updateMany({ chain: session.chain }, { $set: { revokedAt: new Date() } });
   }
 
   private async issue(userId: string, chain: string) {
     const refreshToken = randomBytes(48).toString('base64url');
-    await this.db.system.user_sessions.create({
-      data: { user_id: userId, family_token: chain, refresh_token_hash: sha(refreshToken), expires_at: new Date(Date.now() + config.refreshDays * 86_400_000) },
-    });
+    await this.db.raw('user_sessions').insertOne({ _id: randomUUID(), userId, chain, tokenHash: sha(refreshToken), expiresAt: new Date(Date.now() + config.refreshDays * 86_400_000), rotatedAt: null, revokedAt: null, createdAt: new Date() });
     const accessToken = await new SignJWT().setProtectedHeader({ alg: 'HS256' }).setSubject(userId).setIssuer('familyflow').setIssuedAt().setExpirationTime(`${config.accessMinutes}m`).sign(config.jwtSecret);
     return { accessToken, refreshToken };
   }
@@ -152,18 +159,18 @@ export class MeController {
   constructor(@Inject(Db) private readonly db: Db) {}
   @Get() @Doc('Your profile, spaces and families')
   async me(@UserId() userId: string) {
-    const user = await this.db.system.users.findUniqueOrThrow({ where: { id: userId }, select: { id: true, full_name: true, email: true, is_super_admin: true } });
-    return this.db.asUser(userId, async (tx) => {
-      const personal = await tx.spaces.findFirstOrThrow({ where: { owner_user_id: userId } });
-      const members = await tx.family_members.findMany({ where: { user_id: userId, status: 'active' }, include: { families: { include: { spaces: true } }, roles: { include: { role_permissions: true } }, member_permission_overrides: true } });
-      return {
-        id: user.id, fullName: user.full_name, email: user.email, personalSpaceId: personal.id,
-        families: members.map((m) => {
-          const allowed = new Set(m.roles.role_permissions.map((p) => p.permission_code));
-          for (const o of m.member_permission_overrides) o.allowed ? allowed.add(o.permission_code) : allowed.delete(o.permission_code);
-          return { id: m.family_id, name: m.families.name, currency: m.families.currency, spaceId: allowed.has('finance.view') ? (m.families.spaces?.id ?? null) : null, memberId: m.id, role: m.roles.name, permissions: [...allowed].sort() };
-        }),
-      };
-    });
+    const [user, personal, members] = await Promise.all([
+      this.db.raw('users').findOne({ _id: userId }), this.db.raw('spaces').findOne({ ownerUserId: userId }), this.db.raw('family_members').find({ userId, status: 'active' }, { sort: { joinedAt: 1 } }).toArray(),
+    ]);
+    if (!user || !personal) throw new UnauthorizedException('Please sign in again');
+    const families = new Map((await this.db.raw('families').find({ _id: { $in: members.map((m) => m.familyId) } }).toArray()).map((f) => [f._id, f]));
+    return {
+      id: user._id, fullName: user.fullName, email: user.email, personalSpaceId: personal._id,
+      families: members.map((m) => {
+        const family = families.get(m.familyId)!;
+        const codes = this.db.permissionsOf(m);
+        return { id: family._id, name: family.name, currency: family.currency, spaceId: codes.has('finance.view') ? family.spaceId : null, memberId: m._id, role: m.role, permissions: [...codes].sort() };
+      }),
+    };
   }
 }

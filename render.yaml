@@ -1,0 +1,23 @@
+# Free hosting on Render. Every push to main goes live by itself once the checks on GitHub pass.
+services:
+  - type: web
+    name: familyflow
+    runtime: node
+    plan: free
+    region: singapore
+    branch: main
+    autoDeployTrigger: checksPass
+    buildCommand: npm ci --include=dev && npm run build:online
+    startCommand: npm run start:online -w @familyflow/api
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: NODE_VERSION
+        value: "24"
+      - key: MONGOMS_DISABLE_POSTINSTALL # the small test database is not needed on the host
+        value: "1"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI # typed into Render by the owner, never written here
+        sync: false

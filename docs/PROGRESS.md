@@ -9,6 +9,6 @@
 - Phase 4: loan interest and principal, card statements, adding EMIs and committees in the app, reminders
 - Phase 5: shopping lists, recurring entries, receipt photos
 - Phase 6: more charts, filters and reports
-- Phase 7: security audit, hosting, store builds
+- Phase 7: security audit, automatic backups, store builds
 
-`database-design.sql` is the full target design. The migrations hold only what is built.
+`database-design.sql` is the first design, for PostgreSQL. The app now stores its data in MongoDB, and `apps/api/src/schema.ts` holds what is built. The money and privacy rules are the same.
