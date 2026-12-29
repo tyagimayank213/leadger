@@ -3,7 +3,10 @@ import { Controller, Get, Module, SetMetadata } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD, NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
+import type { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { AuthController, AuthGuard, AuthService, MeController } from './auth.js';
 import { config } from './config.js';
 import { Db } from './db.js';
@@ -30,6 +33,15 @@ export async function createApp() {
   app.enableCors({ origin: config.webOrigins, credentials: true, allowedHeaders: ['content-type', 'authorization', 'idempotency-key', 'x-client'] });
   app.useBodyParser('json', { limit: '2mb' });
   app.setGlobalPrefix('api/v1');
+  if (config.production) app.set('trust proxy', 1); // the host's proxy tells us the visitor's real address, for rate limits
+  const page = join(config.webDir, 'index.html');
+  if (existsSync(page)) {
+    app.useStaticAssets(config.webDir, { index: false, setHeaders: (res, path) => res.setHeader('cache-control', path.includes('_expo') ? 'public, max-age=31536000, immutable' : 'no-cache') });
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const isPage = req.method === 'GET' && !req.path.startsWith('/api/') && !req.path.startsWith('/docs') && req.accepts('html') && !/\.\w+$/.test(req.path);
+      return isPage ? res.setHeader('cache-control', 'no-cache').sendFile(page) : next();
+    });
+  }
   app.enableShutdownHooks();
   if (!config.production) SwaggerModule.setup('docs', app, SwaggerModule.createDocument(app, new DocumentBuilder().setTitle('FamilyFlow API').setVersion('0.1').addBearerAuth().build()));
   return app;

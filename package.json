@@ -1,5 +1,19 @@
-{ "name": "familyflow", "private": true, "workspaces": ["apps/*"],
-  "engines": { "node": ">=22.18" },
+{
+  "name": "familyflow",
+  "private": true,
+  "workspaces": [
+    "apps/*"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
-    "api": "npm run start -w @familyflow/api", "app": "npm run start -w @familyflow/mobile",
-    "start": "node tools/start.mjs", "test": "npm test -w @familyflow/api", "import:data": "node tools/import-data.mjs" } }
+    "api": "npm run start -w @familyflow/api",
+    "app": "npm run start -w @familyflow/mobile",
+    "start": "node tools/start.mjs",
+    "test": "npm test -w @familyflow/api",
+    "import:data": "node tools/import-data.mjs",
+    "build:web": "npm run build:web -w @familyflow/mobile",
+    "build:online": "npm run build -w @familyflow/api && npm run build:web"
+  }
+}

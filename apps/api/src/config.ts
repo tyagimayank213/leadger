@@ -27,6 +27,8 @@ export const config = {
   jwtSecret: jwtSecret(),
   accessMinutes: 15,
   refreshDays: 30,
+  /** The built web app. When it exists the server hands it out itself, so web and API share one address. */
+  webDir: resolve(process.env.WEB_DIR ?? join(import.meta.dirname, '../../mobile/dist')),
   webOrigins: (process.env.WEB_ORIGINS ?? 'http://localhost:8081').split(','),
 };
 if (production && !config.databaseUrl) throw new Error('DATABASE_URL is required in production');

@@ -10,6 +10,7 @@ const TOKEN = 'ff_refresh';
 /** While developing, the server runs on the same computer that Expo Go is connected to. */
 function serverAddress() {
   if (process.env.EXPO_PUBLIC_API_URL) return process.env.EXPO_PUBLIC_API_URL;
+  if (web && !__DEV__) return window.location.origin; // online, one address serves both the app and its data
   const host = web ? window.location.hostname : Constants.expoConfig?.hostUri?.split(':')[0];
   return `http://${host ?? 'localhost'}:3000`;
 }
